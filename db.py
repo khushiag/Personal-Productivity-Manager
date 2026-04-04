@@ -2,74 +2,89 @@ import sqlite3
 import os
 from config import DB_PATH
 
+
 def get_connection():
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
     conn = sqlite3.connect(DB_PATH)
-    conn.row_factory=sqlite3.Row
+    conn.row_factory = sqlite3.Row   # rows behave like dicts
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
+
 
 def init_db():
     conn = get_connection()
     cursor = conn.cursor()
-    
-    
+
+    # ── tasks ──────────────────────────────────────────────────────────────
+    # Stores both top-level goals and their decomposed subtasks.
+    # parent_id is NULL for goals, set to the goal's id for subtasks.
     cursor.executescript("""
-        create table if not exists tasks(
-            id                  integer primary key autoincrement,
-            parent_id           integer references tasks(id) on delete cascade,
-            title               text not null,
-            description         text,
-            deadline            date not null,
-            effort_hrs          real,  -- estimated hours to complete
-            priority            integer default 2, -- 1 high, 2 medium, 3 low
-            status              text default 'pending' check(status in('pending', 'in_progress', 'completed', 'missed')),
-            created_at          datetime default current_timestamp            
+        CREATE TABLE IF NOT EXISTS tasks (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            parent_id       INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+            title           TEXT    NOT NULL,
+            description     TEXT,
+            deadline        DATE    NOT NULL,
+            effort_hrs      REAL,           -- estimated hours to complete
+            priority        INTEGER DEFAULT 2,  -- 1=high, 2=medium, 3=low
+            status          TEXT    DEFAULT 'pending'
+                            CHECK(status IN ('pending', 'in_progress', 'completed', 'missed')),
+            created_at      DATETIME DEFAULT CURRENT_TIMESTAMP
         );
-        
-        create table if not exists daily_schedule(
-            id                  integer primary key autoincrement,
-            task_id             integer not null references tasks(id) on delete cascade,
-            scheduled_date      date not null,
-            time_slot           text,  -- eg 09:00-11:00
-            slot_effort_hrs     real,  -- hours allocated for this session
-            order_in_day        integer default 0,
-            created_at          datetime default current_timestamp,
-            unique(task_id, scheduled_date) -- one slot per task per day
+
+        -- ── daily_schedule ────────────────────────────────────────────────
+        -- Maps tasks to specific dates and time slots.
+        -- One task can appear on multiple days if it spans sessions.
+        CREATE TABLE IF NOT EXISTS daily_schedule (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id         INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            scheduled_date  DATE    NOT NULL,
+            time_slot       TEXT,           -- e.g. "09:00-11:00"
+            slot_effort_hrs REAL,           -- hrs allocated for this session
+            order_in_day    INTEGER DEFAULT 0,
+            created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(task_id, scheduled_date) -- one slot per task per day
         );
-        
-        create table if not exists activity_log (
-            id                  integer primary key autoincrement, 
-            task_id             integer not null references tasks(id) on delete cascade,
-            log_date            date not null default(date('now')),
-            outcome             text not null check(outcome in ('completed', 'missed', 'partial')),
-            time_taken_hrs      real, -- shows the actual time spent
-            notes               text, -- optional user notes
-            logged at           datetime default current_timestamp
+
+        -- ── activity_log ──────────────────────────────────────────────────
+        -- Written when a user marks a task done or missed.
+        -- This is the raw data the agent loop reads to detect patterns.
+        CREATE TABLE IF NOT EXISTS activity_log (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id         INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+            log_date        DATE    NOT NULL DEFAULT (DATE('now')),
+            outcome         TEXT    NOT NULL
+                            CHECK(outcome IN ('completed', 'missed', 'partial')),
+            time_taken_hrs  REAL,           -- actual time spent
+            notes           TEXT,           -- optional user note
+            logged_at       DATETIME DEFAULT CURRENT_TIMESTAMP
         );
-        
-        create table if not exists agent_decisions(
-            id                  integer primary key autoincrement,
-            decision_type       text not null, --eg 'reschedule' or 'priority-boost'
-            reason              text, -- human-readable explanation
-            affected_task_id    integer references tasks(id),
-            decided_at          datetime default current_timestamp
-        );                 
+
+        -- ── agent_decisions ───────────────────────────────────────────────
+        -- Audit trail of every autonomous action the agent takes.
+        -- Useful for debugging and showing the user why things changed.
+        CREATE TABLE IF NOT EXISTS agent_decisions (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            decision_type   TEXT NOT NULL,  -- e.g. 'reschedule', 'priority_boost'
+            reason          TEXT,           -- human-readable explanation
+            affected_task_id INTEGER REFERENCES tasks(id),
+            decided_at      DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
     """)
-    
+
     conn.commit()
     conn.close()
-    print(f"database initialised at: {DB_PATH}")
+    print(f"Database initialised at: {DB_PATH}")
 
 
+# ── TASKS ──────────────────────────────────────────────────────────────────
 
-
-#-----Tasks------
-
-def insert_task(title, deadline, effort_hrs=None, priority=2, description=None, parent_id = None):
+def insert_task(title, deadline, effort_hrs=None, priority=2,
+                description=None, parent_id=None):
     conn = get_connection()
     cursor = conn.execute(
-        """INSERT INTO tasks(title, description, deadline, effort_hrs, priority, parent_id) values(?,?,?,?,?,?)""",
+        """INSERT INTO tasks (title, description, deadline, effort_hrs, priority, parent_id)
+           VALUES (?, ?, ?, ?, ?, ?)""",
         (title, description, deadline, effort_hrs, priority, parent_id)
     )
     task_id = cursor.lastrowid
@@ -80,26 +95,28 @@ def insert_task(title, deadline, effort_hrs=None, priority=2, description=None, 
 
 def get_task(task_id):
     conn = get_connection()
-    row = conn.execute("select * from tasks where id = ?", (task_id)).fetchone()
+    row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
     conn.close()
     return dict(row) if row else None
+
 
 def get_all_pending_tasks():
     conn = get_connection()
     rows = conn.execute(
-        "SELECT * FROM tasks where status = 'pending' ORDER BY deadline, priority"
+        "SELECT * FROM tasks WHERE status = 'pending' ORDER BY deadline, priority"
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
 
-def update_task_status():
+
+def update_task_status(task_id, status):
     conn = get_connection()
-    conn.execute("update tasks set status = ? where id = ?", (status, task_id))
+    conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, task_id))
     conn.commit()
     conn.close()
-    
-    
-#-----schedule-----
+
+
+# ── SCHEDULE ───────────────────────────────────────────────────────────────
 
 def insert_schedule_slot(task_id, scheduled_date, time_slot=None,
                          slot_effort_hrs=None, order_in_day=0):
